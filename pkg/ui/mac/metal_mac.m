@@ -5688,7 +5688,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 // a device that rejects the offline library, takes the same MSL path as live reload.
 static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     UiMetalPipelines *p = &m->pipelines;
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX && defined(__arm64__)
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     _Static_assert(sizeof(ui_metallib_source_hash) == sizeof(digest) + 1, "Metal source digest size");
     CC_SHA256(ui_shaders_msl, sizeof(ui_shaders_msl) - 1, digest);

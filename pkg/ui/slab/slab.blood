@@ -709,6 +709,9 @@ pub struct Shown {
     field_paints: Vec<ui.engine.PaintAt> = []
     field_text: Vec<u8> = []
     field_preedit_node: u32 = ui.NO_NODE
+    ml_lines: Vec<ui.MlShownLine> = []
+    ml_fields: Vec<ui.MlShownField> = []
+    ml_scrolls: Vec<ui.MlScrollState> = []
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
     /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
@@ -909,6 +912,9 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.field_slides.clear()
     s.field_paints.clear()
     s.field_text.clear()
+    s.ml_lines.clear()
+    s.ml_fields.clear()
+    s.ml_scrolls.clear()
     s.fade_texts.clear()
     s.fade_icons.clear()
     s.fade_images.clear()

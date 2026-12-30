@@ -1,0 +1,236 @@
+namespace ui
+
+priv layer TestMlStopHost: ui.FieldStopHost {
+    fn source() -> ui.FieldStopSource { .Pure }
+    fn offsets(_font: ui.Font, _buf: Vec<u8>, _bytes: Vec<u64>, mut _out: Vec<f32>) -> Option<u64> { .None }
+}
+
+priv fn build_test_ml(text: str, wrap: bool, wrap_w: f32) -> ui.MlLayout {
+    let layout = ui.MlLayout {}
+    let scratch = ui.MlScratch {}
+    let bytes = std.bytes.of_str(text)
+    provide { ui.engine.NoHostText, TestMlStopHost } {
+        ui.ml_layout_build(
+            bytes.view_of(), ui.Font.sized(14.0, 0u8), wrap, wrap_w,
+            ui.OutlineText {}, mut scratch, mut layout,
+        )
+    }
+    layout
+}
+
+test "textarea multiline normalize and cursor remap" {
+    let clean = ui.field_multiline("a\r\nb\rc\u{0085}d\u{2028}e\u{2029}f\tg\x01h")
+    assert clean == "a\nb\nc\nd\ne\nf\tgh"
+    let (mapped, cs, ce) = ui.field_multiline_with_cursors("ab\r\ncd", 2u32, 5u32)
+    assert mapped == "ab\ncd"
+    assert cs == 2u32
+    assert ce == 4u32
+}
+
+test "textarea editing undo coalescing and newlines" {
+    let a = ui.TextArea {}
+    a.set("line1\r\nline2")
+    assert a.value == "line1\nline2"
+    assert a.line_count() == 2u64
+    assert a.selection.caret == 11u64
+
+    // Consecutive typing within 750ms coalesces into one undo step.
+    assert a.commit("!", 100u64) is .Changed
+    assert a.commit("?", 200u64) is .Changed
+    assert a.value == "line1\nline2!?"
+    // Newline starts a separate undo group.
+    assert a.commit("\n", 250u64) is .Changed
+    assert a.commit("x", 300u64) is .Changed
+    assert a.line_count() == 3u64
+
+    assert a.apply_change(ui.FieldChange { operation: .Undo, selection: a.selection }) is .Changed
+    assert a.value == "line1\nline2!?\n"
+    assert a.apply_change(ui.FieldChange { operation: .Undo, selection: a.selection }) is .Changed
+    assert a.value == "line1\nline2!?"
+    assert a.apply_change(ui.FieldChange { operation: .Undo, selection: a.selection }) is .Changed
+    assert a.value == "line1\nline2"
+    assert a.apply_change(ui.FieldChange { operation: .Redo, selection: a.selection }) is .Changed
+    assert a.value == "line1\nline2!?"
+
+    // Multiline paste preserves line breaks as one atomic undo step.
+    a.select(0u64, 5u64)
+    assert a.paste("hi\nthere") is .Changed
+    assert a.value == "hi\nthere\nline2!?"
+    assert a.apply_change(ui.FieldChange { operation: .Undo, selection: a.selection }) is .Changed
+    assert a.value == "line1\nline2!?"
+
+    // Read-only refuses edits.
+    a.read_only = true
+    assert a.paste("nope") is .Handled
+    assert a.value == "line1\nline2!?"
+}
+
+test "textarea layout empty hard breaks and trailing newline" {
+    let empty = build_test_ml("", true, 200.0)
+    assert empty.lines.len() == 1u64
+    assert empty.content_h == empty.line_h
+
+    let trail = build_test_ml("ab\n\ncd\n", true, 200.0)
+    assert trail.lines.len() == 4u64
+    assert trail.lines[0].byte_start == 0u32
+    assert trail.lines[0].byte_end == 2u32
+    assert trail.lines[1].byte_start == 3u32
+    assert trail.lines[1].byte_end == 3u32
+    assert trail.lines[2].byte_start == 4u32
+    assert trail.lines[2].byte_end == 6u32
+    assert trail.lines[3].byte_start == 7u32
+    assert trail.lines[3].byte_end == 7u32
+}
+
+test "textarea soft wrap affinity and cjk" {
+    let l = build_test_ml("hello world", true, 52.0)
+    assert l.lines.len() >= 2u64
+    let seam = l.lines[0].byte_end
+    assert l.lines[1].byte_start == seam
+    assert !l.lines[0].hard_end
+    assert l.line_of(seam, true) == 0u64
+    assert l.line_of(seam, false) == 1u64
+
+    let (e_byte, e_up) = l.visual_line_edge(0u32, false, true)
+    assert e_byte == seam
+    assert e_up
+    let (s_byte, s_up) = l.visual_line_edge(seam, false, false)
+    assert s_byte == seam
+    assert !s_up
+
+    // CJK text wraps cleanly at grapheme boundaries without splitting UTF-8.
+    let cjk = build_test_ml("你好世界中文测试", true, 40.0)
+    assert cjk.lines.len() >= 2u64
+    assert cjk.lines[cjk.lines.len() - 1u64].byte_end == "你好世界中文测试".len().to_u32()
+
+    // Disabling wrap keeps a single visual line.
+    let unwrapped = build_test_ml("hello world wide line", false, 52.0)
+    assert unwrapped.lines.len() == 1u64
+}
+
+test "textarea vertical nav and selection spans" {
+    let l = build_test_ml("abcdef\n\nxy", true, 400.0)
+    assert l.lines.len() == 3u64
+    let pref_x = l.caret_pos(5u32, false).1
+    // Down from line 0 col 5 into empty line 1 lands at byte 7, then down into line 2 lands at end (10).
+    let (b1, up1) = l.step_vertical(5u32, false, 1, pref_x)
+    assert b1 == 7u32
+    let (b2, _) = l.step_vertical(b1, up1, 1, pref_x)
+    assert b2 == 10u32
+
+    // Cross-line selection spanning empty middle line emits newline pad on empty line.
+    let spans: Vec<(f32, f32)> = []
+    ui.ml_line_selection_spans(l, 0u64, 2u32, 9u32, 5.0, mut spans)
+    assert spans.len() == 1u64
+    assert spans[0].1 > spans[0].0
+    ui.ml_line_selection_spans(l, 1u64, 2u32, 9u32, 5.0, mut spans)
+    assert spans.len() == 1u64
+    assert spans[0].0 == 0.0
+    assert spans[0].1 == 5.0
+}
+
+enum TaMsg { Area { change: ui.FieldChange } }
+
+struct TaState { area: ui.TextArea = ui.TextArea {} }
+
+fn ta_draw(s: TaState, mut v: ui.View<TaMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.text_area("ed", "editor", s.area, ui.FieldSpec { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 64.0 }, wrap: s.area.wrap, follow_caret: true }) { move c =>
+            .Area { change: move c }
+        }
+    })
+}
+
+fn ta_on(mut s: TaState, move msg: TaMsg, move cmds: ui.Cmds<TaMsg>) -> ui.Cmds<TaMsg> {
+    match move msg {
+        .Area { change } => { let _ = s.area.apply_change(change) }
+    }
+    move cmds
+}
+
+test "textarea scene caret enter ime and wheel" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<TaMsg>(32u64, 300.0, 200.0)
+    let st = TaState {}
+    st.area.set("line0\nline1\nline2\nline3\nline4\nline5")
+    st.area.select(0u64, 0u64)
+    let text = ui.OutlineText {}
+
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    // Click inside textarea: caret and IME cursor become active.
+    scene.input_with(mut st, .Down { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Up { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    assert scene.slab.shown.ime_cursor.active == 1u32
+    assert scene.slab.shown.field_paints.len() >= 1u64
+    assert scene.slab.shown.ml_lines.len() >= 2u64
+
+    // Enter inserts a newline.
+    scene.input_with(mut st, .Key { key: .Enter }, ta_draw, ta_on)
+    assert st.area.line_count() == 7u64
+
+    // Multiline IME preedit populates field_text, underlines, and keeps active ime_cursor.
+    scene.input_with(mut st, .Preedit { text: "你\n好", cursor_start: 0u32, cursor_end: 4u32 }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    assert scene.slab.shown.field_text.len() > 0u64
+    assert scene.slab.shown.ime_cursor.active == 1u32
+
+    // Commit replaces preedit atomically.
+    scene.input_with(mut st, .Commit { text: "世界", composed: true }, ta_draw, ta_on)
+    assert st.area.value.contains("世界")
+
+    // Wheel scrolls vertically inside the overflowing textarea.
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    scene.input_with(mut st, .Wheel { x: 40.0, y: 30.0, dy: 40.0 }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    assert scene.slab.shown.ml_fields.len() == 1u64
+    assert scene.slab.shown.ml_fields[0].scroll_y > 0.0
+
+    // Cmd+A selects the entire document, then multi-rect selection highlights span lines.
+    scene.input_with(mut st, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    assert scene.slab.shown.field_paints.len() >= 2u64
+}
+
+test "textarea scene drag double triple click and vertical arrows" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<TaMsg>(32u64, 300.0, 200.0)
+    let st = TaState {}
+    st.area.set("alpha beta\n\nxy")
+    st.area.select(0u64, 0u64)
+    let text = ui.OutlineText {}
+
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    // Click near end of line 0, then Down into empty line 1, then Down into line 2.
+    scene.input_with(mut st, .Down { x: 80.0, y: 14.0 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Up { x: 80.0, y: 14.0 }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    let y0 = scene.slab.shown.ime_cursor.y
+    scene.input_with(mut st, .Key { key: .Down }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    let y1 = scene.slab.shown.ime_cursor.y
+    assert y1 > y0
+    scene.input_with(mut st, .Key { key: .Down }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    let y2 = scene.slab.shown.ime_cursor.y
+    assert y2 > y1
+
+    // Double-click selects a word ("alpha").
+    scene.input_with(mut st, .Tick { now_ns: 100_000_000u64 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Down { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Up { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Tick { now_ns: 200_000_000u64 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Down { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Up { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    let sel2 = scene.eph.selection
+    assert sel2 is .Some(s2) && s2.anchor == 0u32 && s2.head == 5u32
+
+    // Triple-click selects the entire logical line including trailing newline.
+    scene.input_with(mut st, .Tick { now_ns: 300_000_000u64 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Down { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    scene.input_with(mut st, .Up { x: 20.0, y: 14.0 }, ta_draw, ta_on)
+    let _ = scene.step_with(st, mut sh, text, ta_draw)
+    let sel3 = scene.eph.selection
+    assert sel3 is .Some(s3) && s3.anchor == 0u32 && s3.head == 11u32
+}

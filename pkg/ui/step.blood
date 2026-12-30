@@ -282,6 +282,10 @@ pub struct Scene<Msg> {
     priv wheel_time_ns: u64 = 0
     /// Retained `GlyphStop`s for unshaped editable single-line fields across frames.
     priv field_stop_cache: FieldStopCache = FieldStopCache {}
+    /// Retained visual-line layouts for scene-edited multiline fields (`View.text_area`, `View.editor`).
+    priv ml_cache: ui.MlCache = ui.MlCache {}
+    /// Shift modifier latched from `InputMeta.mods` for the active `Input.Down` dispatch.
+    ptr_shift: bool = false
 }
 
 /// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
@@ -1267,6 +1271,7 @@ fn step_abort_draw<Msg>(mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind) {
     w.hover_only_paint = false
     w.sidecars = ui.engine.SidecarCaps {}
     reset_field_stop_boundary(mut w.field_stop_cache)
+    w.ml_cache.preedit_node = ui.NO_NODE
     w.pending = w.pending.join(kind)
 }
 
@@ -1564,6 +1569,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             mut w.field_stop_cache, w.slab.v.decl, w.slab.laid, text,
             stop_phase, mut w.slab.v.fields, mut w.slab.v.field_stops,
         )
+        ui.sync_ml_layouts(
+            mut w.ml_cache, w.slab.v.decl, w.slab.laid, w.slab.v.fields.view_of(), text, stop_phase,
+        )
         let stop_len = w.slab.v.field_stops.len()
         if stop_len > 0 && stop_len <= FIELD_STOP_MAX_ROUTED {
             ui.engine.grow_vec(mut w.routing.scratch.stops, stop_len)
@@ -1628,6 +1636,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             }
             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+            ui.engine.refresh_ml_chrome_with(w.slab.v.decl, w.slab.v.fields.view_of(), w.slab.laid, text, mut w.ml_cache, mut w.slab.shown, w.eph)
+            for sc in w.slab.shown.ml_scrolls {
+                ui.ml_scroll_set(mut w.eph.ml_scrolls, sc.id, sc.x, sc.y)
+            }
+            w.eph.ml_follow_caret = false
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
             // Whatever moved on its own may have left a hovering pointer, or come under it.
@@ -1659,6 +1672,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                             ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
                             sync_scene_hover_sidecars(mut w)
                             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+                            ui.engine.refresh_ml_chrome_with(w.slab.v.decl, w.slab.v.fields.view_of(), w.slab.laid, text, mut w.ml_cache, mut w.slab.shown, w.eph)
+                            for sc in w.slab.shown.ml_scrolls {
+                                ui.ml_scroll_set(mut w.eph.ml_scrolls, sc.id, sc.x, sc.y)
+                            }
+                            w.eph.ml_follow_caret = false
                             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
                         }
                         let _ = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
@@ -2954,7 +2972,9 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                 w.eph.input_clicks.reset()
                 leave_if_outside_hover(mut d, mut w)
                 let had_drag = w.eph.drag is .Some(_)
+                w.ptr_shift = meta.mods.shift
                 let plan = ui.input_begin(mut w, ev, d.input_serial)
+                w.ptr_shift = false
                 arm_leave_if_drag_cleared(mut d, mut w, had_drag)
                 return apply_input_plan(mut d, mut w, move plan)
             }
@@ -4019,11 +4039,16 @@ pub fn Scene.dispatch_pick<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut a
     pump_input_app(mut w, mut app, mut drv, move pump)
 }
 
-/// Internal to `pkg/ui`: starts a scratch single-line field edit request if `id` is admitted.
+/// Internal to `pkg/ui`: starts a scratch single-line or scene-edited multiline field edit request if `id` is admitted.
 fn begin_edit_field<Msg>(mut w: Scene<Msg>, id: ui.Id, change: ui.FieldChange) -> bool {
     w.hover_only_paint = false
     let .Some(route) = w.field_route(id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
+    let ok = route.kind is .SingleLine
+        || (route.kind is .MultiLine
+            && ui.engine.current_field(w, id) is .Some(f)
+            && f.input_owner is .Scene
+            && f.editor is .None)
+    if !ok { return false }
     begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone() })
     true
 }
@@ -4237,13 +4262,24 @@ namespace ui.engine
 /// `View.on_input`). Mirrors `own_key` and `own_edit`, leaving `Tab`, `Enter`, `Escape`, and
 /// empty-selection copy/cut to `View.key`.
 priv fn focused_field_claims_key<Msg>(scene: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
-    let .Some(field) = focused_single_field(scene) else { return false }
+    let .Some(field) = focused_editable_field(scene) else { return false }
     if !(field.input_owner is .Scene) { return false }
     if scene.routing.displayed.is_occluded(field.id) { return false }
     let .Some(route) = scene.field_route(field.id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
+    let is_ml = field.kind is .MultiLine
+    if !(route.kind is .SingleLine || (is_ml && route.kind is .MultiLine)) { return false }
     let layer = displayed_field_layer(scene.routing.displayed, route.target)
     if ui.is_behind_modal(scene.routing.displayed.top_modal, layer) { return false }
+    if is_ml {
+        if key is .Enter && !mods.cmd && !mods.ctrl && !mods.opt { return true }
+        if key is .PageUp | .PageDown && !mods.cmd && !mods.ctrl && !mods.opt { return true }
+        if std.os.macos() && mods.cmd && !mods.ctrl && !mods.opt && (key is .Up | .Down) { return true }
+        if !std.os.macos() && mods.ctrl && !mods.cmd && !mods.opt && (key is .Home | .End) { return true }
+        if std.os.macos() && mods.ctrl && !mods.cmd && !mods.opt {
+            let ch: u32 = match key { .Char { ch } => if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }, _ => 0u32 }
+            if ch == 'p' || ch == 'n' { return true }
+        }
+    }
     match ui.edit_key(key, mods) {
         .Move | .Delete | .SelectAll | .Paste | .Undo | .Redo => true
         .Copy | .Cut => focused_field_has_selection(scene, field)
@@ -4311,7 +4347,7 @@ priv fn stale_confirmed_caret<Msg>(w: ui.Scene<Msg>) -> Option<ui.Id> {
 
 priv fn needs_field_refresh<Msg>(w: ui.Scene<Msg>) -> bool {
     let .Some(field) = stale_confirmed_caret(w) else { return false }
-    w.field_route(field) is .Some(route) && route.kind is .SingleLine
+    w.field_route(field) is .Some(route) && (route.kind is .SingleLine || route.kind is .MultiLine)
 }
 
 priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
@@ -4319,8 +4355,9 @@ priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -
     if bound_owned_key_slot(w, key, mods) is .Some { return false }
     let edit = ui.edit_key(key, mods)
     if w.field_route(field) is .Some(route) {
-        if route.kind is .SingleLine {
+        if route.kind is .SingleLine || route.kind is .MultiLine {
             return !(edit is .Pass) || ui.engine.plain_field_key(key, mods)
+                || (route.kind is .MultiLine && (key is .Enter | .PageUp | .PageDown))
         }
     } else if w.authority.right(field.bits) is .Some {
         return false
@@ -4341,6 +4378,21 @@ priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -
 /// focused one, Up/Down jump a single-line field to its edges on macOS, and Escape collapses a
 /// field's selection.
 priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    // Multiline document-edge and Emacs vertical navigation shortcuts run before `edit_key`.
+    if ui.engine.focused_ml_field(w) is .Some(mf) {
+        if std.os.macos() && mods.cmd && !mods.ctrl && !mods.opt && (key is ui.KeyIn.Up | ui.KeyIn.Down) {
+            return (ui.engine.step_vertical_key(mut w, if key is ui.KeyIn.Down { 1 } else { -1 }, mods.shift, true), .Done)
+        }
+        if !std.os.macos() && mods.ctrl && !mods.cmd && !mods.opt && (key is ui.KeyIn.Home | ui.KeyIn.End) {
+            return (ui.engine.step_vertical_key(mut w, if key is ui.KeyIn.End { 1 } else { -1 }, mods.shift, true), .Done)
+        }
+        if std.os.macos() && mods.ctrl && !mods.cmd && !mods.opt {
+            let ch: u32 = match key { ui.KeyIn.Char { ch } => if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }, _ => 0u32 }
+            if ch == 'p' || ch == 'n' {
+                return (ui.engine.step_vertical_key(mut w, if ch == 'n' { 1 } else { -1 }, mods.shift, false), .Done)
+            }
+        }
+    }
     let edit = ui.edit_key(key, mods)
     if !(edit is .Pass) { return own_edit(mut w, edit) }
     if mods.cmd || mods.ctrl || mods.opt { return (ui.engine.FrameKind.Idle, .Done) }
@@ -4353,7 +4405,11 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (paint_if(moved || field_moved), .Done)
         }
         ui.KeyIn.Enter | ui.KeyIn.Space => {
-            if key is ui.KeyIn.Space && ui.engine.focused_single_field(w) is .Some {
+            if key is ui.KeyIn.Enter && ui.engine.focused_ml_field(w) is .Some {
+                let field = w.eph.focus
+                return (.Idle, field_action(ui.engine.field_type(mut w, field, "\n")))
+            }
+            if key is ui.KeyIn.Space && ui.engine.focused_editable_field(w) is .Some {
                 let field = w.eph.focus
                 return (.Idle, field_action(ui.engine.field_type(mut w, field, " ")))
             }
@@ -4371,7 +4427,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             if is_function_key_scalar(ch) {
                 return (ui.engine.FrameKind.Idle, .Done)
             }
-            if ui.engine.focused_single_field(w) is .Some {
+            if ui.engine.focused_editable_field(w) is .Some {
                 let field = w.eph.focus
                 let text = std.text.from_scalar(ch)
                 return (.Idle, field_action(ui.engine.field_type(mut w, field, move text)))
@@ -4379,21 +4435,31 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
+            if ui.engine.focused_ml_field(w) is .Some {
+                return (ui.engine.step_vertical_key(mut w, if key is ui.KeyIn.Down { 1 } else { -1 }, mods.shift, false), .Done)
+            }
             if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
             (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
+        }
+        ui.KeyIn.PageUp | ui.KeyIn.PageDown => {
+            if ui.engine.focused_ml_field(w) is .Some(mf) {
+                let page = ui.engine.ml_page_lines(w, mf.id)
+                let delta = if key is ui.KeyIn.PageDown { page } else { 0 - page }
+                return (ui.engine.step_vertical_key(mut w, delta, mods.shift, false), .Done)
+            }
+            (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
         _ => (ui.engine.FrameKind.Idle, .Done)
     }
 }
 
-/// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
-/// deletion need an editable field; caret moves also walk a read-only field's caret.
+/// Applies one decoded editing chord to the focused single-line or multiline `.Scene` field.
 priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
     if edit is ui.EditKey.Move { unit, right, extend } {
         return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done)
     }
-    let .Some(f) = ui.engine.focused_single_field(w) else {
+    let .Some(f) = ui.engine.focused_editable_field(w) else {
         // Backspace with no editable field keeps its old meaning: step the caret left.
         let back = match edit {
             ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right
@@ -4788,11 +4854,15 @@ priv fn on_wheel<Msg>(
         true
     }
     let moved = false
-    if (has_dy || (is_direct && phase is .Began)) && can_scroll {
+    let has_dx = std.f32.is_finite(dx) && dx != 0.0
+    if (has_dy || has_dx || (is_direct && phase is .Began)) && can_scroll {
         let rem = if has_dy { dy } else { 0.0 }
+        let (ml_moved, ml_rem) = ui.engine.ml_scroll_wheel(mut w, x, y, dx, rem)
+        if ml_moved { moved = true; rem = ml_rem }
         let cursor = w.pointer_routes_len()
         let stretch_target: Option<ui.engine.ScrollRange> = .None
-        loop {
+        if rem != 0.0 || (is_direct && phase is .Began) {
+            loop {
             let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
             if is_fling && !fling_allows(w, s.key, .Ancestors) {
                 cursor = idx
@@ -4863,9 +4933,10 @@ priv fn on_wheel<Msg>(
             cursor = idx
         }
         if is_direct && allow_stretch && rem.abs() * w.eph.pixel_scale > ui.engine.STRETCH_MIN_PULL_PX {
-            if stretch_target is .Some(st) {
-                if w.eph.stretch_pull(ui.Id { bits: st.key }, rem, st.height, w.now_ns) {
-                    moved = true
+                if stretch_target is .Some(st) {
+                    if w.eph.stretch_pull(ui.Id { bits: st.key }, rem, st.height, w.now_ns) {
+                        moved = true
+                    }
                 }
             }
         }
@@ -4926,6 +4997,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let held = w.eph.grip
             let active_drag = w.eph.drag
             w.eph.drag = .None
+            ui.engine.release_ml_pointer(mut w)
             let released = w.eph.press_to(ui.Id.none())
             if active_drag is .Some(dg) {
                 let flushed = ui.engine.flush_deferred_selection(mut w)
@@ -4993,6 +5065,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 let rel = w.eph.press_to(ui.Id.none())
                 if rel { w.hover_only_paint = false }
                 (hover_need.join(paint_if(rel)), .Done)
+            } else if w.eph.ml_pointer.down {
+                let dragged = ui.engine.place_field_drag(mut w, x, y)
+                if dragged { w.hover_only_paint = false }
+                (hover_need.join(paint_if(dragged)), .Done)
             } else {
                 (hover_need, .Done)
             }
@@ -5014,7 +5090,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let focused = focus_button(mut w.eph, id)
             w.eph.pointer_focus = !id.is_none()
             let modality = w.eph.pointer_focus != was_ptr
-            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, keep) }
+            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, y, w.ptr_shift, keep) }
             let down_need = paint_if(pressed || focused || modality || placed)
             let next_grip: Option<ui.engine.DragGrip> = if picked is .Some(p)
                 && std.f32.is_finite(x) && std.f32.is_finite(y)
@@ -5048,6 +5124,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
         }
         ui.Input.Cancel => {
             let active_drag = w.eph.drag
+            ui.engine.release_ml_pointer(mut w)
             let need = ui.engine.release_stashed_cancel(mut w)
             if active_drag is .Some(dg) && ui.engine.drag_grip_live(w.authority, w.members, dg) {
                 let (px, py) = finite_drag_pt(w.eph.pointer_x, w.eph.pointer_y, dg.start_x, dg.start_y, dg)

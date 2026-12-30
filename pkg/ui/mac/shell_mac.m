@@ -3225,6 +3225,44 @@ static bool key_tries_ime(uint32_t mods, int32_t named, bool ime_active, bool im
     return ime_composing || ((mods & UI_MOD_CTRL) == 0u && named == 0);
 }
 
+static bool symbolic_hotkey_matches(NSDictionary *entry, unsigned short kc, NSEventModifierFlags flags) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return false;
+    id enabled = entry[@"enabled"];
+    if (![enabled isKindOfClass:[NSNumber class]] || ![(NSNumber *)enabled boolValue]) return false;
+    NSDictionary *val = entry[@"value"];
+    if (![val isKindOfClass:[NSDictionary class]]) return false;
+    id type = val[@"type"];
+    if ([type isKindOfClass:[NSString class]] && ![(NSString *)type isEqualToString:@"standard"]) return false;
+    NSArray *params = val[@"parameters"];
+    if (![params isKindOfClass:[NSArray class]] || params.count < 3) return false;
+    if (![params[1] isKindOfClass:[NSNumber class]] || ![params[2] isKindOfClass:[NSNumber class]]) return false;
+    if ([(NSNumber *)params[1] unsignedShortValue] != kc) return false;
+    const NSEventModifierFlags base_mask =
+        NSEventModifierFlagShift | NSEventModifierFlagControl |
+        NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    NSEventModifierFlags raw_want = (NSEventModifierFlags)[(NSNumber *)params[2] unsignedLongLongValue];
+    NSEventModifierFlags mask = base_mask | (raw_want & NSEventModifierFlagFunction);
+    return (flags & mask) == (raw_want & mask);
+}
+
+// Matches macOS Input Source switching symbolic hotkeys (60 = previous, 61 = next) so the event
+// loop forwards them to [NSApp sendEvent:] instead of swallowing them.
+static bool is_input_source_hotkey(NSEvent *e) {
+    if (!e) return false;
+    CFPropertyListRef plist = CFPreferencesCopyAppValue(
+        CFSTR("AppleSymbolicHotKeys"), CFSTR("com.apple.symbolichotkeys"));
+    if (!plist) return false;
+    if (CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+        CFRelease(plist);
+        return false;
+    }
+    NSDictionary *dict = (__bridge_transfer NSDictionary *)plist;
+    unsigned short kc = e.keyCode;
+    NSEventModifierFlags flags = e.modifierFlags;
+    return symbolic_hotkey_matches(dict[@"60"], kc, flags)
+        || symbolic_hotkey_matches(dict[@"61"], kc, flags);
+}
+
 // Opt-in headless smoke script (enabled only when BLOOD_UI_HEADLESS_SCRIPT=1 without
 // --headless-daemon / UI_WINDOW_HEADLESS_DAEMON): a move to the centre, Tab, Space, Right, Down,
 // a typed 'a' and Ctrl+Cmd+F, then 120 Hz ticks until script_len events have run, and a quit.
@@ -3742,6 +3780,13 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeKeyDown) {
+                        if (is_input_source_hotkey(e)) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
+                        } else {
                         NSEventModifierFlags flags = e.modifierFlags;
                         uint32_t mods = translate_mods(flags);
                         uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
@@ -3827,8 +3872,9 @@ static uint64_t blood_ui_poll_impl(
                                 inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .b = (int32_t)ch, .t_ns = ts });
                             }
                         }
+                        }
                     } else if (t == NSEventTypeKeyUp) {
-                        if (shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
+                        if (shell_key_goes_to_sibling(dst, has_sibling, overlay_active) || is_input_source_hotkey(e)) {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
@@ -3850,6 +3896,13 @@ static uint64_t blood_ui_poll_impl(
                     } else if (t == NSEventTypeFlagsChanged) {
                         uint32_t mods = translate_mods(e.modifierFlags);
                         inbox_push(dst, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = 0, .t_ns = ts });
+                        // Forward modifier transitions to AppKit/HIToolbox so symbolic input-source
+                        // hotkeys (e.g. Cmd+Space) and Shift/CapsLock/Globe IME toggles stay live.
+                        end_shell_borrow(dst);
+                        dst = NULL;
+                        tl_live_poll.in_appkit_send = true;
+                        [NSApp sendEvent:e];
+                        tl_live_poll.in_appkit_send = false;
                     } else {
                         end_shell_borrow(dst);
                         dst = NULL;

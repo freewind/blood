@@ -208,6 +208,11 @@ pub struct Ephemera {
     /// Bound at composition start; later frames can clip the pane out.
     preedit_document: Option<ui.authority.Owner> = .None
     cancel_ime: bool = false
+    ml_scrolls: Vec<ui.MlScrollState> = []
+    ml_caret_upstream: bool = false
+    ml_pref_x: Option<(ui.Id, f32)> = .None
+    ml_follow_caret: bool = false
+    ml_pointer: ui.MlPointer = ui.MlPointer {}
     scroll: Vec<ui.engine.ScrollAt>
     scroll_cap: u64
     scroll_clock: u64
@@ -357,6 +362,9 @@ pub fn Ephemera.focus_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
         e.focus_owner = .None
         e.declared_selection = .None
         e.deferred_selection = .None
+        e.ml_caret_upstream = false
+        e.ml_pref_x = .None
+        e.ml_follow_caret = false
     }
     e.pointer_focus = false
     e.focus = id

@@ -1,0 +1,162 @@
+/// Multiline text editor state (`ui.TextArea`) mirroring `ui.TextField` ergonomics while
+/// preserving line breaks, soft-wrapping preference, coalesced Undo/Redo history, and
+/// grapheme-exact UTF-8 selections.
+namespace ui
+
+pub struct TextArea {
+    read_only: bool = false
+    wrap: bool = true
+    ended_preedit: bool = false
+    value: str = ""
+    rev: u64 = 0u64
+    selection: ui.doc.Selection = ui.doc.Selection {}
+    undo_stack: FieldStack = FieldStack {}
+    redo_stack: FieldStack = FieldStack {}
+    group: FieldEdit = FieldEdit.Separate
+    last_edit_ns: u64 = 0u64
+}
+
+/// Replaces the document text (normalizing CRLF/CR/Unicode line breaks to `\n`), moves caret to
+/// the end, and clears undo/redo history.
+pub fn TextArea.set(mut a: TextArea, text: str) {
+    a.rev += 1u64
+    a.value = field_multiline(text)
+    a.selection = ui.doc.Selection { anchor: a.value.len, caret: a.value.len }
+    a.undo_stack = FieldStack {}
+    a.redo_stack = FieldStack {}
+    a.group = .Separate
+    a.ended_preedit = false
+}
+
+pub fn TextArea.selected(a: TextArea) -> str {
+    a.value[a.selection.start()..a.selection.end()].clone()
+}
+
+pub fn TextArea.line_count(a: TextArea) -> u64 {
+    std.bytes.count_byte(a.value, 10u8) + 1u64
+}
+
+pub fn TextArea.select(mut a: TextArea, anchor: u64, caret: u64) {
+    a.group = .Separate
+    a.ended_preedit = false
+    a.selection = ui.doc.Selection {
+        anchor: field_boundary(a.value, anchor, false)
+        caret: field_boundary(a.value, caret, false)
+    }
+}
+
+pub fn TextArea.select_all(mut a: TextArea) {
+    a.group = .Separate
+    a.ended_preedit = false
+    a.selection = ui.doc.Selection { anchor: 0u64, caret: a.value.len }
+}
+
+priv fn area_edit(mut a: TextArea, lo: u64, hi: u64, text: str, kind: FieldEdit, ns: u64) -> FieldAction {
+    if a.read_only { return .Handled }
+    a.ended_preedit = false
+    if lo == hi && text.len == 0u64 { return .Handled }
+    if a.value[lo..hi] == text {
+        a.group = .Separate
+        a.selection = ui.doc.Selection { anchor: hi, caret: hi }
+        return .Handled
+    }
+    let merge = kind != .Separate && a.group == kind && a.selection.is_empty()
+        && ns >= a.last_edit_ns && ns - a.last_edit_ns <= FIELD_GROUP_NS
+    if !merge { a.undo_stack.remember(a.value, a.selection) }
+    a.redo_stack = FieldStack {}
+    a.group = kind
+    a.last_edit_ns = ns
+    let len = a.value.len()
+    if lo == len && hi == len {
+        a.value.push(text)
+    } else {
+        a.value = field_splice(a.value, lo, hi, text)
+    }
+    a.rev += 1u64
+    let caret = field_boundary(a.value, lo + text.len, true)
+    a.selection = ui.doc.Selection { anchor: caret, caret }
+    .Changed
+}
+
+pub fn TextArea.paste(mut a: TextArea, text: str) -> FieldAction {
+    let clean = field_multiline(text)
+    if clean.len == 0u64 { return .Handled }
+    let s = a.selection
+    area_edit(mut a, s.start(), s.end(), clean, .Separate, 0u64)
+}
+
+pub fn TextArea.cut(mut a: TextArea) -> FieldAction {
+    let s = a.selection
+    area_edit(mut a, s.start(), s.end(), "", .Separate, 0u64)
+}
+
+pub fn TextArea.commit(mut a: TextArea, text: str, ns: u64) -> FieldAction {
+    if a.read_only { return .Handled }
+    let composed = a.ended_preedit
+    a.ended_preedit = false
+    let clean = field_multiline(text)
+    if clean.len == 0u64 { return .Handled }
+    let s = a.selection
+    let has_nl = std.bytes.count_byte(clean, 10u8) > 0u64
+    let kind = if composed || has_nl || clean.next_grapheme(0u64) < clean.len {
+        FieldEdit.Separate
+    } else {
+        FieldEdit.Typing
+    }
+    area_edit(mut a, s.start(), s.end(), clean, kind, ns)
+}
+
+pub fn TextArea.commit_ime(mut a: TextArea, text: str, ns: u64) -> FieldAction {
+    if a.read_only { return .Handled }
+    a.group = .Separate
+    a.ended_preedit = true
+    a.commit(text, ns)
+}
+
+priv fn area_history(mut a: TextArea, redo: bool) -> FieldAction {
+    if a.read_only { return .Handled }
+    a.group = .Separate
+    a.ended_preedit = false
+    let item = if redo { a.redo_stack.take() } else { a.undo_stack.take() }
+    let .Some(snapshot) = item else { return .Handled }
+    if redo { a.undo_stack.remember(a.value, a.selection) }
+    else { a.redo_stack.remember(a.value, a.selection) }
+    a.selection = snapshot.selection
+    a.value = move snapshot.value
+    a.rev += 1u64
+    .Changed
+}
+
+priv fn area_delete(mut a: TextArea, right: bool, ns: u64) -> FieldAction {
+    let range = a.selection
+    if !range.is_empty() { return a.cut() }
+    let to = ui.edit_step(std.bytes.of_str(a.value), 0u64, a.value.len, range.caret, right, .Grapheme)
+    let kind = if right { FieldEdit.Delete } else { FieldEdit.Backspace }
+    let span = ui.doc.Selection { anchor: range.caret, caret: to }
+    area_edit(mut a, span.start(), span.end(), "", kind, ns)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TextArea.accepts(a: TextArea, displayed_rev: u64, change: FieldChange) -> bool {
+    if change.basis is .Some(rev) { return rev == a.rev }
+    displayed_rev == a.rev || (change.selection.anchor == a.selection.anchor && change.selection.caret == a.selection.caret)
+}
+
+pub fn TextArea.apply_change(mut a: TextArea, change: FieldChange) -> FieldAction {
+    if change.basis is .Some(rev) && rev != a.rev { return .Pass }
+    let s = change.selection
+    if s.anchor != a.selection.anchor || s.caret != a.selection.caret {
+        a.select(s.anchor, s.caret)
+    }
+    match change.operation {
+        FieldOperation.Select => .Handled
+        FieldOperation.Type => a.commit(change.text, change.time_ns)
+        FieldOperation.Commit => a.commit_ime(change.text, change.time_ns)
+        FieldOperation.Paste => a.paste(change.text)
+        FieldOperation.Backspace => area_delete(mut a, false, change.time_ns)
+        FieldOperation.ForwardDelete => area_delete(mut a, true, change.time_ns)
+        FieldOperation.Cut => a.cut()
+        FieldOperation.Undo => area_history(mut a, false)
+        FieldOperation.Redo => area_history(mut a, true)
+    }
+}

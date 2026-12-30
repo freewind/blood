@@ -5,11 +5,11 @@ namespace ui
 /// Frame phase driving `sync_field_stops`: `Rebuild` resets the caller-stop boundary; `Relayout`
 /// keeps it while refreshing generic `TextSystem` stops; `Paint` reuses retained stops for both.
 @derive(Copy)
-priv enum FieldStopPhase { Rebuild, Relayout, Paint }
+enum FieldStopPhase { Rebuild, Relayout, Paint }
 
 /// Measurement backend identity in `FieldStopKey` so host, fontset, or fallback changes invalidate.
 @derive(Copy, Eq)
-priv enum FieldStopSource {
+enum FieldStopSource {
     Pure
     Host { handle: u64, fontset_rev: u64, fallback_adv_bits: u32 }
 }
@@ -36,7 +36,7 @@ priv fn host_stop_source(text: ui.engine.HostText) -> FieldStopSource {
 /// Internal host caret-map hook wired by `step_finish` and `step_finish_host` without widening
 /// `ui.engine.HostTextOps`. Returns `.None` when no live host is bound, or `.Some(n)` once the
 /// host attempted measurement (so rejected widths are not masked by fallback advances).
-priv service FieldStopHost {
+service FieldStopHost {
     fn source() -> FieldStopSource
     fn offsets(font: ui.Font, buf: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> Option<u64>
 }
@@ -126,7 +126,7 @@ priv fn clear_or_shrink<T>(mut v: Vec<T>, want: u64) {
 }
 
 /// Bitwise `ui.Font` comparison so `NaN` float fields stay cache-stable (unlike IEEE `Eq`).
-priv fn same_font_bits(a: ui.Font, b: ui.Font) -> bool {
+fn same_font_bits(a: ui.Font, b: ui.Font) -> bool {
     a.scale.to_bits() == b.scale.to_bits() && a.face == b.face
         && a.size_pt.to_bits() == b.size_pt.to_bits() && a.align == b.align
         && a.explicit_face == b.explicit_face && a.line_height.to_bits() == b.line_height.to_bits()
@@ -192,7 +192,7 @@ priv fn auto_field_span(
     .Some((base, avail, field_stop_font(decl, i), line_w.to_bits()))
 }
 
-priv fn stops_are_usable(xs: [f32], count: u64) -> bool {
+fn stops_are_usable(xs: [f32], count: u64) -> bool {
     if count == 0 || xs.len() < count || !std.f32.is_finite(xs[0]) { return false }
     let lo = xs[0]
     let hi = xs[0]

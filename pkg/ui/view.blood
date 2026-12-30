@@ -2043,6 +2043,8 @@ pub struct FieldBinding {
     pub follow_caret: bool = false
     /// Smooth unanimated docked IME height steps (0.5 < |step| <= 80 dp) while focused.
     pub smooth_ime_step: bool = false
+    /// Enable soft line wrapping on scene-edited multiline fields (`View.text_area`).
+    pub wrap: bool = true
 }
 
 /// Whether a declared field is edited by `Scene` (`View.field` / `View.text_field`) or by a
@@ -2684,6 +2686,8 @@ pub struct FieldSpec {
     pub follow_caret: bool = false
     /// Smooth unanimated docked IME height steps (0.5 < |step| <= 80 dp) while focused.
     pub smooth_ime_step: bool = false
+    /// Enable soft line wrapping on scene-edited multiline fields (`View.text_area`).
+    pub wrap: bool = true
 }
 
 @budget(max_heap_allocs: 0)
@@ -2749,6 +2753,45 @@ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.Te
 pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
     let emitted = text_field_declare(mut v, key, label, f, spec)
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+/// Declares a multiline text area bound to caller-owned `ui.TextArea` `a`.
+/// Supports hard and soft line wrapping, caret, multi-rect selection, mouse click/drag/multi-click,
+/// vertical arrow and page navigation preserving preferred X, wheel and follow-caret scrolling,
+/// clipboard (newline-preserving), Undo/Redo coalescing, and multiline IME composition.
+@inline
+pub fn View.text_area<Msg>(mut v: View<Msg>, key: str, label: str, a: ui.TextArea, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = text_area_declare(mut v, key, label, a, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+priv fn text_area_declare<Msg>(mut v: View<Msg>, key: str, label: str, a: ui.TextArea, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
+    let (slot, font) = resolve_field_slot_font(v.decl, spec)
+    declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, a.value, a.selection, a.rev, .MultiLine, a.read_only)
+    if v.fields.len() > 0u64 {
+        let last = v.fields.len() - 1u64
+        v.fields[last].wrap = spec.wrap && a.wrap
+        v.fields[last].follow_caret = spec.follow_caret
+    }
+    if v.request is .Some(_) {
+        return take_area_change(mut v, a)
+    }
+    .None
+}
+
+priv fn take_area_change<Msg>(mut v: View<Msg>, a: ui.TextArea) -> Option<ui.FieldChange> {
+    if v.request is .Some(request) {
+        if request.route.target.owner.key == v.last_id().bits {
+            v.probe_target_seen = true
+            if !a.read_only
+                && request.route.kind is .MultiLine && a.accepts(request.route.text_rev, request.change) {
+                let pending = move v.request
+                v.request = .None
+                if pending is .Some(item) { return .Some(move item.change) }
+            }
+        }
+    }
+    .None
 }
 
 priv fn take_field_change<Msg>(mut v: View<Msg>, f: ui.TextField) -> Option<ui.FieldChange> {

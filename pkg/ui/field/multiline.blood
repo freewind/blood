@@ -1,0 +1,956 @@
+/// Multiline scene-field layout, soft wrapping, grapheme-exact hit-testing, vertical caret motion,
+/// BiDi-aware selection intervals, and cached visual-line shaping shared across macOS, Linux, and
+/// Windows backends (each visual line renders as one single-line `TextRun` below the wrap ratio).
+namespace ui
+
+/// Normalizes multiline text: CRLF (as one), CR, U+0085, U+2028, and U+2029 become `\n`;
+/// preserves `\t` and printable characters (including ZWJ and variation selectors); drops other
+/// C0, DEL, and C1 control codes.
+pub fn field_multiline(text: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, text.len)
+    let at: u64 = 0u64
+    let cr = false
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\n' && cr {
+            cr = false
+            continue
+        }
+        cr = c.c == '\r'
+        if cr || c.c == '\n' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push("\n")
+        } else if c.c == '\t' || (c.c >= 32 && (c.c < 127 || c.c >= 160)) {
+            out.push_char(c.c)
+        }
+    }
+    out
+}
+
+/// Normalizes multiline `text` like [[field_multiline]] while remapping UTF-8 byte offsets
+/// `cursor_start` and `cursor_end` into the normalized output.
+pub fn field_multiline_with_cursors(text: str, cursor_start: u32, cursor_end: u32) -> (str, u32, u32) {
+    let out: str = ""
+    std.text.reserve(mut out, text.len)
+    let raw_s = cursor_start.to_u64()
+    let raw_e = cursor_end.to_u64()
+    let map_s: u64 = 0u64
+    let map_e: u64 = 0u64
+    let at: u64 = 0u64
+    let cr = false
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\n' && cr {
+            cr = false
+            if at <= raw_s { map_s = out.len }
+            if at <= raw_e { map_e = out.len }
+            continue
+        }
+        cr = c.c == '\r'
+        if cr || c.c == '\n' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push("\n")
+        } else if c.c == '\t' || (c.c >= 32 && (c.c < 127 || c.c >= 160)) {
+            out.push_char(c.c)
+        }
+        if at <= raw_s { map_s = out.len }
+        if at <= raw_e { map_e = out.len }
+    }
+    let s32 = if map_s > 4294967295u64 { 4294967295u32 } else { map_s.to_u32() }
+    let e32 = if map_e > 4294967295u64 { 4294967295u32 } else { map_e.to_u32() }
+    (move out, s32, e32)
+}
+
+/// Persistent scroll offsets for one multiline `.Scene` field.
+@derive(Copy, Eq)
+pub struct MlScrollState {
+    id: ui.Id = ui.Id.none()
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+/// Multi-click and drag-selection tracker for multiline `.Scene` fields (2D radius check).
+@derive(Copy)
+pub struct MlPointer {
+    down: bool = false
+    id: ui.Id = ui.Id.none()
+    time: u64 = 0u64
+    x: f32 = 0.0
+    y: f32 = 0.0
+    clicks: u32 = 0u32
+    origin: ui.doc.Selection = ui.doc.Selection {}
+    origin_upstream: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+fn MlPointer.repeated(p: MlPointer, id: ui.Id, x: f32, y: f32, ns: u64) -> bool {
+    if p.clicks == 0u32 || p.id != id || ns <= p.time || ns - p.time > 450_000_000u64 {
+        return false
+    }
+    let dx = x - p.x
+    let dy = y - p.y
+    dx * dx + dy * dy <= 16.0
+}
+
+/// One laid-out visual line inside a multiline `.Scene` field.
+@derive(Copy)
+struct MlLine {
+    /// Start byte offset relative to the field's text span.
+    byte_start: u32 = 0u32
+    /// Exclusive end byte offset relative to the field's text span (excludes hard break bytes).
+    byte_end: u32 = 0u32
+    /// Logical paragraph start byte offset (relative to field text span).
+    para_start: u32 = 0u32
+    /// Logical paragraph end byte offset excluding hard break bytes.
+    para_end: u32 = 0u32
+    /// Byte offset right after this paragraph's hard break (equals `para_end` at EOF).
+    para_next: u32 = 0u32
+    /// Range into `MlLayout.stops` (`stop.byte` is relative to field text span).
+    stop_first: u32 = 0u32
+    stop_count: u32 = 0u32
+    /// Visual advance width of this line in points.
+    width: f32 = 0.0
+    /// True when visual x stops are monotonically non-decreasing (pure LTR).
+    ordered: bool = true
+    /// True when terminated by a hard newline or EOF; false when soft-wrapped.
+    hard_end: bool = true
+}
+
+/// Complete visual-line layout and grapheme stop map for one multiline `.Scene` field.
+struct MlLayout {
+    lines: Vec<MlLine> = []
+    stops: Vec<ui.authority.GlyphStop> = []
+    line_h: f32 = 0.0
+    content_w: f32 = 0.0
+    content_h: f32 = 0.0
+    wrap_w: f32 = 0.0
+    wrap: bool = true
+    ordered_all: bool = true
+    text_len: u32 = 0u32
+}
+
+/// Lightweight per-visual-line descriptor stored on `Shown` for `encode_gpu`.
+@derive(Copy)
+struct MlShownLine {
+    node: u32 = ui.NO_NODE
+    byte_at: u32 = 0u32
+    byte_len: u32 = 0u32
+    x_off: f32 = 0.0
+    y_off: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+    from_preedit: bool = false
+}
+
+/// Per-field scroll and layout metadata stored on `Shown` for `on_wheel`, hit-test, and paint.
+@derive(Copy)
+struct MlShownField {
+    id: ui.Id = ui.Id.none()
+    node: u32 = ui.NO_NODE
+    text_rect: ui.Rect = ui.Rect.zero()
+    content_w: f32 = 0.0
+    content_h: f32 = 0.0
+    line_h: f32 = 0.0
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+    wrap: bool = true
+}
+
+@budget(max_heap_allocs: 0)
+fn MlLayout.clear(mut l: MlLayout) {
+    l.lines.clear()
+    l.stops.clear()
+    l.line_h = 0.0
+    l.content_w = 0.0
+    l.content_h = 0.0
+    l.wrap_w = 0.0
+    l.wrap = true
+    l.ordered_all = true
+    l.text_len = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_clamp_u32(v: u32, hi: u32) -> u32 {
+    if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_u64_to_u32(v: u64) -> u32 {
+    if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_is_space(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 0x3000u32 || std.text.is_whitespace(std.text.Char(cp))
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_is_cjk(cp: u32) -> bool {
+    (cp >= 0x3040u32 && cp <= 0x30FFu32)
+        || (cp >= 0x31F0u32 && cp <= 0x31FFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFFEFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2EBFFu32)
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_no_line_start(cp: u32) -> bool {
+    cp == ',' || cp == '.' || cp == ';' || cp == ':' || cp == '!' || cp == '?'
+        || cp == ')' || cp == ']' || cp == '}'
+        || cp == 0x3001u32 || cp == 0x3002u32 || cp == 0x3009u32 || cp == 0x300Bu32
+        || cp == 0x300Du32 || cp == 0x300Fu32 || cp == 0x3011u32 || cp == 0x3015u32
+        || cp == 0x2019u32 || cp == 0x201Du32
+        || cp == 0xFF01u32 || cp == 0xFF09u32 || cp == 0xFF0Cu32 || cp == 0xFF0Eu32
+        || cp == 0xFF1Au32 || cp == 0xFF1Bu32 || cp == 0xFF1Fu32 || cp == 0xFF3Du32
+        || cp == 0xFF5Du32
+}
+
+@budget(max_heap_allocs: 0)
+fn ml_no_line_end(cp: u32) -> bool {
+    cp == '(' || cp == '[' || cp == '{'
+        || cp == 0x3008u32 || cp == 0x300Au32 || cp == 0x300Cu32 || cp == 0x300Eu32
+        || cp == 0x3010u32 || cp == 0x3014u32 || cp == 0x2018u32 || cp == 0x201Cu32
+        || cp == 0xFF08u32 || cp == 0xFF3Bu32 || cp == 0xFF5Bu32
+}
+
+/// True if wrapping between the grapheme ending at `pos` (prev scalar `prev_cp`) and the grapheme
+/// starting at `pos` (next scalar `cur_cp`) is a preferred soft-break opportunity.
+@budget(max_heap_allocs: 0)
+fn ml_can_soft_break(
+    bytes: [u8],
+    para_lo: u64,
+    pos: u64,
+    para_hi: u64,
+    prev_cp: u32,
+    cur_cp: u32,
+    mut soft: ui.SoftBreaks,
+) -> bool {
+    if pos <= para_lo || pos >= para_hi { return false }
+    // Keep trailing spaces on the current line; break right after a space before a non-space.
+    if ml_is_space(prev_cp) && !ml_is_space(cur_cp) { return true }
+    if ml_no_line_start(cur_cp) || ml_no_line_end(prev_cp) { return false }
+    if (ml_is_cjk(prev_cp) || ml_is_cjk(cur_cp)) && !ml_is_space(cur_cp) { return true }
+    soft.at(bytes, para_lo, pos, para_hi)
+}
+
+/// Measures grapheme byte stops `rel_bytes` (strictly increasing from 0 to `slice.len()`)
+/// into `out_x` via `FieldStopHost` (macOS CoreText / Windows DirectWrite / host bidi) or
+/// `bidi_offsets_text` / deterministic grapheme-width fallback.
+priv fn ml_measure_stops<T: ui.engine.TextSystem>(
+    slice_buf: Vec<u8>,
+    font: ui.Font,
+    rel_bytes: Vec<u64>,
+    mut out_x: Vec<f32>,
+    mut scratch_bidi: BidiScratch,
+    text_sys: T,
+) -> (f32, bool) needs { ui.engine.HostTextOps, FieldStopHost } {
+    out_x.clear()
+    let count = rel_bytes.len()
+    let slen = slice_buf.len()
+    if count == 0u64 { return (0.0, true) }
+    if slen == 0u64 || count == 1u64 {
+        out_x.push(0.0)
+        return (0.0, true)
+    }
+    let got = match FieldStopHost.offsets(font, slice_buf, rel_bytes, mut out_x) {
+        .Some(n) => n
+        .None => bidi_offsets_text(
+            text_sys, font, slice_buf, rel_bytes, mut out_x, mut scratch_bidi,
+        )
+    }
+    if got == count && stops_are_usable(out_x.view_of(), count) {
+        let min_x = out_x[0u64]
+        let max_x = out_x[0u64]
+        let ordered = true
+        for k in 1u64..count {
+            let x = out_x[k]
+            if x < out_x[k - 1u64] { ordered = false }
+            if x < min_x { min_x = x }
+            if x > max_x { max_x = x }
+        }
+        if min_x != 0.0 {
+            for k in 0u64..count { out_x[k] = out_x[k] - min_x }
+        }
+        let w = ui.nonneg_f32(max_x - min_x)
+        return (w, ordered)
+    }
+    // Deterministic fallback matching `FieldLine.shape` when host measurement is unavailable.
+    out_x.clear()
+    out_x.push(0.0)
+    let raw: [u8] = slice_buf.view_of()
+    let size = ui.nonneg_f32(font.effective_pt())
+    let spacing = clean_letter_spacing(font.letter_spacing)
+    let width: f32 = 0.0
+    for i in 1u64..count {
+        let b0 = rel_bytes[i - 1u64]
+        let b1 = rel_bytes[i]
+        let seg = std.text.from_utf8_lossy(raw[b0..b1])
+        let cells = std.text.grapheme_width(seg)
+        let step = tracked_advance(cells.to_f32() * size * 0.55, spacing)
+        width = ui.nonneg_f32(width + step)
+        out_x.push(width)
+    }
+    (width, true)
+}
+
+/// Resolves exact line height matching `HostText.empty(font)` / `FontMetrics.fallback`.
+priv fn ml_resolve_line_h<T: ui.engine.TextSystem>(font: ui.Font, text_sys: T) -> f32 needs { ui.engine.HostTextOps } {
+    let size = font.effective_pt()
+    if !(size > 0.0) || !std.f32.is_finite(size) { return 0.0 }
+    let m = ui.engine.text_empty(text_sys, font)
+    if m.h > 0.0 && std.f32.is_finite(m.h) { m.h }
+    else { ui.FontMetrics.fallback(font.effective_scale()).line_h() }
+}
+
+/// Emits one measured visual line `[seg_lo, seg_hi]` belonging to paragraph `[p_start, p_end]`.
+priv fn ml_emit_line(
+    mut out: MlLayout,
+    base_off: u32,
+    p_start: u32,
+    p_end: u32,
+    p_next: u32,
+    rel_bytes: [u64],
+    xs: [f32],
+    width: f32,
+    ordered: bool,
+    hard_end: bool,
+) {
+    let first = out.stops.len().to_u32()
+    let count = rel_bytes.len()
+    out.stops.reserve(count)
+    for k in 0u64..count {
+        out.stops.push(ui.authority.GlyphStop {
+            byte: base_off.to_u64() + rel_bytes[k]
+            x: xs[k]
+        })
+    }
+    let seg_end = if count > 0u64 { base_off + ml_u64_to_u32(rel_bytes[count - 1u64]) } else { base_off }
+    out.lines.push(MlLine {
+        byte_start: base_off
+        byte_end: seg_end
+        para_start: p_start
+        para_end: p_end
+        para_next: p_next
+        stop_first: first
+        stop_count: count.to_u32()
+        width
+        ordered
+        hard_end
+    })
+    if width > out.content_w { out.content_w = width }
+    if !ordered { out.ordered_all = false }
+}
+
+/// Scratch buffers reused across paragraphs/frames so warm shaping avoids repeated allocations.
+struct MlScratch {
+    para_buf: Vec<u8> = []
+    seg_buf: Vec<u8> = []
+    rel_bytes: Vec<u64> = []
+    seg_bytes: Vec<u64> = []
+    xs: Vec<f32> = []
+    seg_xs: Vec<f32> = []
+    bidi: BidiScratch = BidiScratch {}
+}
+
+/// Shapes UTF-8 `text_bytes` into visual lines and exact per-line glyph stops in `out`.
+/// Unwrapped paragraphs reuse their single measurement pass; wrapped paragraphs re-shape each
+/// visual line slice independently so stops match the exact single-line `TextRun` rendered.
+fn ml_layout_build<T: ui.engine.TextSystem>(
+    text_bytes: [u8],
+    font: ui.Font,
+    wrap: bool,
+    wrap_w: f32,
+    text_sys: T,
+    mut scratch: MlScratch,
+    mut out: MlLayout,
+) needs { ui.engine.HostTextOps, FieldStopHost } {
+    out.clear()
+    let line_h = ml_resolve_line_h(font, text_sys)
+    out.line_h = line_h
+    out.wrap = wrap
+    let eff_wrap_w = if wrap && std.f32.is_finite(wrap_w) && wrap_w > 1.0 { wrap_w } else { 0.0 }
+    out.wrap_w = eff_wrap_w
+    let total_len = text_bytes.len()
+    out.text_len = ml_u64_to_u32(total_len)
+    if total_len == 0u64 {
+        out.stops.push(ui.authority.GlyphStop { byte: 0u64, x: 0.0 })
+        out.lines.push(MlLine {
+            byte_start: 0u32, byte_end: 0u32,
+            para_start: 0u32, para_end: 0u32, para_next: 0u32,
+            stop_first: 0u32, stop_count: 1u32,
+            width: 0.0, ordered: true, hard_end: true,
+        })
+        out.content_h = line_h
+        return
+    }
+    let pos: u64 = 0u64
+    let had_trailing_break = false
+    loop {
+        let p_start = pos
+        while pos < total_len && text_bytes[pos] != 10u8 && text_bytes[pos] != 13u8 {
+            pos += 1u64
+        }
+        let p_end = pos
+        let p_next = pos
+        had_trailing_break = false
+        if pos < total_len {
+            if text_bytes[pos] == 13u8 && pos + 1u64 < total_len && text_bytes[pos + 1u64] == 10u8 {
+                p_next = pos + 2u64
+            } else {
+                p_next = pos + 1u64
+            }
+            pos = p_next
+            had_trailing_break = true
+        }
+        let ps32 = ml_u64_to_u32(p_start)
+        let pe32 = ml_u64_to_u32(p_end)
+        let pn32 = ml_u64_to_u32(p_next)
+        if p_start == p_end {
+            let first = out.stops.len().to_u32()
+            out.stops.push(ui.authority.GlyphStop { byte: p_start, x: 0.0 })
+            out.lines.push(MlLine {
+                byte_start: ps32, byte_end: pe32,
+                para_start: ps32, para_end: pe32, para_next: pn32,
+                stop_first: first, stop_count: 1u32,
+                width: 0.0, ordered: true, hard_end: true,
+            })
+        } else {
+            let p_len = p_end - p_start
+            scratch.para_buf.clear()
+            scratch.para_buf.push_bytes(text_bytes[p_start..p_end])
+            scratch.rel_bytes.clear()
+            scratch.rel_bytes.push(0u64)
+            let cpos = p_start
+            while cpos < p_end {
+                let next = ui.next_utf8_cluster(text_bytes, cpos, p_end)
+                cpos = if next > cpos && next <= p_end { next } else { cpos + 1u64 }
+                scratch.rel_bytes.push(cpos - p_start)
+            }
+            let (para_w, para_ordered) = ml_measure_stops(
+                scratch.para_buf, font, scratch.rel_bytes, mut scratch.xs, mut scratch.bidi, text_sys,
+            )
+            let needs_wrap = eff_wrap_w > 0.0 && para_w > eff_wrap_w && scratch.rel_bytes.len() > 2u64
+            if !needs_wrap {
+                ml_emit_line(
+                    mut out, ps32, ps32, pe32, pn32,
+                    scratch.rel_bytes.view_of(), scratch.xs.view_of(),
+                    para_w, para_ordered, true,
+                )
+            } else {
+                // Soft-wrap greedily using paragraph stop advances (monotonic LTR prefix or
+                // per-cluster delta span), then re-shape each visual line independently.
+                let ncl = scratch.rel_bytes.len() - 1u64
+                let ls: u64 = 0u64
+                let soft = ui.SoftBreaks.new()
+                while ls < ncl {
+                    let base_x = if para_ordered { scratch.xs[ls] } else { 0.0 }
+                    let k = ls + 1u64
+                    let last_brk: u64 = 0u64
+                    let hit_end = true
+                    while k <= ncl {
+                        let span_w = if para_ordered {
+                            scratch.xs[k] - base_x
+                        } else {
+                            // For RTL/BiDi paragraphs estimate width by bounding x span of [ls..k].
+                            let lo_x = scratch.xs[ls]
+                            let hi_x = lo_x
+                            for j in ls + 1u64..k + 1u64 {
+                                let xj = scratch.xs[j]
+                                if xj < lo_x { lo_x = xj }
+                                if xj > hi_x { hi_x = xj }
+                            }
+                            hi_x - lo_x
+                        }
+                        if k < ncl {
+                            let bp = p_start + scratch.rel_bytes[k]
+                            let prev_bp = p_start + scratch.rel_bytes[k - 1u64]
+                            let (prev_cp, _) = ui.utf8_scalar(text_bytes, prev_bp, bp)
+                            let (cur_cp, _) = ui.utf8_scalar(text_bytes, bp, p_end)
+                            if ml_can_soft_break(text_bytes, p_start, bp, p_end, prev_cp, cur_cp, mut soft) {
+                                // Only remember a break opportunity if the line up to this point
+                                // fits (or if this cluster is trailing whitespace right at the seam).
+                                let prev_w = if para_ordered {
+                                    scratch.xs[k] - base_x
+                                } else {
+                                    span_w
+                                }
+                                if prev_w <= eff_wrap_w || ml_is_space(prev_cp) {
+                                    last_brk = k
+                                }
+                            }
+                        }
+                        if span_w > eff_wrap_w && k > ls + 1u64 {
+                            // Allow trailing spaces to stay on the current visual line cleanly.
+                            let prev_bp = p_start + scratch.rel_bytes[k - 1u64]
+                            let cur_bp = p_start + scratch.rel_bytes[k]
+                            let (cp_prev, _) = ui.utf8_scalar(text_bytes, prev_bp, cur_bp)
+                            if !ml_is_space(cp_prev) {
+                                hit_end = false
+                                break
+                            }
+                        }
+                        k += 1u64
+                    }
+                    let le = if hit_end {
+                        ncl
+                    } else if last_brk > ls {
+                        last_brk
+                    } else {
+                        // One unbroken run wider than `eff_wrap_w`: break at the last cluster that
+                        // fit (advancing at least one cluster so progress is strictly guaranteed).
+                        if k - 1u64 > ls { k - 1u64 } else { ls + 1u64 }
+                    }
+                    let seg_start = p_start + scratch.rel_bytes[ls]
+                    let seg_end = p_start + scratch.rel_bytes[le]
+                    scratch.seg_buf.clear()
+                    scratch.seg_buf.push_bytes(text_bytes[seg_start..seg_end])
+                    scratch.seg_bytes.clear()
+                    for j in ls..le + 1u64 {
+                        scratch.seg_bytes.push(scratch.rel_bytes[j] - scratch.rel_bytes[ls])
+                    }
+                    let (sw, s_ord) = ml_measure_stops(
+                        scratch.seg_buf, font, scratch.seg_bytes, mut scratch.seg_xs, mut scratch.bidi, text_sys,
+                    )
+                    let hard_end = le >= ncl
+                    ml_emit_line(
+                        mut out, ml_u64_to_u32(seg_start), ps32, pe32, pn32,
+                        scratch.seg_bytes.view_of(), scratch.seg_xs.view_of(),
+                        sw, s_ord, hard_end,
+                    )
+                    ls = le
+                }
+            }
+        }
+        if !had_trailing_break || pos >= total_len {
+            if had_trailing_break {
+                // Trailing `\n` creates a final empty line at EOF.
+                let first = out.stops.len().to_u32()
+                let e32 = ml_u64_to_u32(total_len)
+                out.stops.push(ui.authority.GlyphStop { byte: total_len, x: 0.0 })
+                out.lines.push(MlLine {
+                    byte_start: e32, byte_end: e32,
+                    para_start: e32, para_end: e32, para_next: e32,
+                    stop_first: first, stop_count: 1u32,
+                    width: 0.0, ordered: true, hard_end: true,
+                })
+            }
+            break
+        }
+    }
+    out.content_h = out.lines.len().to_f32() * line_h
+}
+
+/// Returns the visual line index containing `(byte, upstream)`. At a soft-wrap seam where
+/// `lines[i].byte_end == lines[i+1].byte_start`, `upstream == true` picks `i` (end of upper line).
+@budget(max_heap_allocs: 0)
+fn MlLayout.line_of(l: MlLayout, byte: u32, upstream: bool) -> u64 {
+    let n = l.lines.len()
+    if n <= 1u64 { return 0u64 }
+    let b = ml_clamp_u32(byte, l.text_len)
+    for i in 0u64..n {
+        let ln = l.lines[i]
+        if b < ln.byte_start {
+            return if i > 0u64 { i - 1u64 } else { 0u64 }
+        }
+        if b < ln.byte_end {
+            return i
+        }
+        if b == ln.byte_end {
+            if ln.hard_end || upstream || i + 1u64 == n {
+                return i
+            }
+            // Soft-wrap seam with downstream affinity: step onto the next visual line.
+            return i + 1u64
+        }
+    }
+    n - 1u64
+}
+
+/// Visual x offset (points from left edge of line) for `byte` clamped to `line_ix`.
+@budget(max_heap_allocs: 0)
+fn MlLayout.x_on_line(l: MlLayout, line_ix: u64, byte: u32) -> f32 {
+    if line_ix >= l.lines.len() { return 0.0 }
+    let ln = l.lines[line_ix]
+    let f = ln.stop_first.to_u64()
+    let c = ln.stop_count.to_u64()
+    if c == 0u64 || f > l.stops.len() || c > l.stops.len() - f { return 0.0 }
+    let target = ml_clamp_u32(byte, ln.byte_end).to_u64()
+    if target <= ln.byte_start.to_u64() { return l.stops[f].x }
+    let lo: u64 = 0u64
+    let hi = c
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if l.stops[f + mid].byte <= target { lo = mid } else { hi = mid }
+    }
+    l.stops[f + lo].x
+}
+
+/// Returns `(line_ix, visual_x)` for `(byte, upstream)`.
+@budget(max_heap_allocs: 0)
+fn MlLayout.caret_pos(l: MlLayout, byte: u32, upstream: bool) -> (u64, f32) {
+    let li = l.line_of(byte, upstream)
+    (li, l.x_on_line(li, byte))
+}
+
+/// Finds the nearest stop index inside `line_ix` for visual x coordinate `target_x`.
+@budget(max_heap_allocs: 0)
+fn MlLayout.nearest_stop_ix(l: MlLayout, line_ix: u64, target_x: f32) -> u64 {
+    let ln = l.lines[line_ix]
+    let f = ln.stop_first.to_u64()
+    let c = ln.stop_count.to_u64()
+    if c <= 1u64 || f > l.stops.len() || c > l.stops.len() - f { return 0u64 }
+    if ln.ordered {
+        let lo: u64 = 0u64
+        let hi = c - 1u64
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            let mid_x = (l.stops[f + mid].x + l.stops[f + mid + 1u64].x) * 0.5
+            if target_x < mid_x { hi = mid } else { lo = mid + 1u64 }
+        }
+        lo
+    } else {
+        let best: u64 = 0u64
+        let best_d = std.f32.abs(target_x - l.stops[f].x)
+        for k in 1u64..c {
+            let d = std.f32.abs(target_x - l.stops[f + k].x)
+            if d < best_d {
+                best_d = d
+                best = k
+            }
+        }
+        best
+    }
+}
+
+/// Hit-tests `(local_x, local_y)` (relative to unpadded text rect) into `(byte_offset, upstream)`.
+@budget(max_heap_allocs: 0)
+fn MlLayout.hit(l: MlLayout, local_x: f32, local_y: f32, scroll_x: f32, scroll_y: f32) -> (u32, bool) {
+    let n = l.lines.len()
+    if n == 0u64 { return (0u32, false) }
+    let lh = if l.line_h > 0.0 { l.line_h } else { 1.0 }
+    let doc_y = local_y + scroll_y
+    let row: u64 = if doc_y <= 0.0 {
+        0u64
+    } else {
+        let raw = std.f32.floor(doc_y / lh)
+        if !std.f32.is_finite(raw) || raw < 0.0 { 0u64 }
+        else {
+            let idx = raw.to_u64()
+            if idx >= n { n - 1u64 } else { idx }
+        }
+    }
+    let ln = l.lines[row]
+    let f = ln.stop_first.to_u64()
+    let c = ln.stop_count.to_u64()
+    if c <= 1u64 || f > l.stops.len() || c > l.stops.len() - f {
+        return (ln.byte_start, false)
+    }
+    let doc_x = local_x + scroll_x
+    let k = l.nearest_stop_ix(row, doc_x)
+    let byte = ml_u64_to_u32(l.stops[f + k].byte)
+    let upstream = !ln.hard_end && byte == ln.byte_end && ln.byte_end > ln.byte_start
+    (byte, upstream)
+}
+
+/// Hit-test helper for double-clicking a word: steps back one cluster when clicking the right half
+/// of an LTR glyph so double-click selects the clicked glyph's word.
+@budget(max_heap_allocs: 0)
+fn MlLayout.hit_word_byte(l: MlLayout, local_x: f32, local_y: f32, scroll_x: f32, scroll_y: f32) -> u32 {
+    let (byte, upstream) = l.hit(local_x, local_y, scroll_x, scroll_y)
+    let row = l.line_of(byte, upstream)
+    if row >= l.lines.len() { return byte }
+    let ln = l.lines[row]
+    if !ln.ordered || ln.stop_count <= 1u32 || byte <= ln.byte_start { return byte }
+    let doc_x = local_x + scroll_x
+    if l.x_on_line(row, byte) > doc_x {
+        let f = ln.stop_first.to_u64()
+        let c = ln.stop_count.to_u64()
+        for k in 1u64..c {
+            if ml_u64_to_u32(l.stops[f + k].byte) == byte {
+                return ml_u64_to_u32(l.stops[f + k - 1u64].byte)
+            }
+        }
+    }
+    byte
+}
+
+/// Moves one or more visual lines vertically while preserving `pref_x`.
+@budget(max_heap_allocs: 0)
+fn MlLayout.step_vertical(l: MlLayout, byte: u32, upstream: bool, delta_lines: i64, pref_x: f32) -> (u32, bool) {
+    let n = l.lines.len()
+    if n == 0u64 { return (0u32, false) }
+    let cur = l.line_of(byte, upstream).to_i64()
+    let target = cur + delta_lines
+    if target < 0 { return (0u32, false) }
+    if target >= n.to_i64() { return (l.text_len, false) }
+    let row = target.to_u64()
+    let ln = l.lines[row]
+    let f = ln.stop_first.to_u64()
+    let c = ln.stop_count.to_u64()
+    if c <= 1u64 || f > l.stops.len() || c > l.stops.len() - f {
+        return (ln.byte_start, false)
+    }
+    let k = l.nearest_stop_ix(row, pref_x)
+    let out_byte = ml_u64_to_u32(l.stops[f + k].byte)
+    let out_up = !ln.hard_end && out_byte == ln.byte_end && ln.byte_end > ln.byte_start
+    (out_byte, out_up)
+}
+
+/// Visual line start (`right == false`) or visual line end (`right == true`) preserving affinity.
+@budget(max_heap_allocs: 0)
+fn MlLayout.visual_line_edge(l: MlLayout, byte: u32, upstream: bool, right: bool) -> (u32, bool) {
+    let row = l.line_of(byte, upstream)
+    if row >= l.lines.len() { return (0u32, false) }
+    let ln = l.lines[row]
+    if right {
+        (ln.byte_end, !ln.hard_end && ln.byte_end > ln.byte_start)
+    } else {
+        (ln.byte_start, false)
+    }
+}
+
+/// Logical paragraph span `[para_start, para_next)` for triple-click line selection.
+@budget(max_heap_allocs: 0)
+fn MlLayout.paragraph_span(l: MlLayout, byte: u32, upstream: bool) -> (u32, u32) {
+    let row = l.line_of(byte, upstream)
+    if row >= l.lines.len() { return (0u32, 0u32) }
+    let ln = l.lines[row]
+    (ln.para_start, ln.para_next)
+}
+
+/// Minimal vertical scroll adjustment keeping `line_ix` visible inside `view_h`.
+@budget(max_heap_allocs: 0)
+fn ml_reveal_scroll_y(prev_y: f32, line_ix: u64, line_h: f32, content_h: f32, view_h: f32) -> f32 {
+    if !(view_h > 0.0) || !(line_h > 0.0) || !(content_h > view_h)
+        || !std.f32.is_finite(content_h) || !std.f32.is_finite(view_h) {
+        return 0.0
+    }
+    let max_y = content_h - view_h
+    let cur = ml_clamp_f32(prev_y, 0.0, max_y)
+    let top = line_ix.to_f32() * line_h
+    let bot = top + line_h
+    if top < cur { cur = top }
+    else if bot > cur + view_h { cur = bot - view_h }
+    ml_clamp_f32(cur, 0.0, max_y)
+}
+
+/// Horizontal reveal scroll (always `0.0` when soft-wrapping is enabled).
+@budget(max_heap_allocs: 0)
+fn ml_reveal_scroll_x(prev_x: f32, caret_x: f32, content_w: f32, view_w: f32, wrap: bool) -> f32 {
+    if wrap { return 0.0 }
+    field_reveal_scroll(prev_x, caret_x, content_w, view_w)
+}
+
+/// Appends merged visual highlight spans `(x0, x1)` for selection `[sel_lo, sel_hi]` on `line_ix`.
+/// Handles both LTR fast path and mixed RTL/BiDi visual reordering cleanly.
+fn ml_line_selection_spans(
+    l: MlLayout,
+    line_ix: u64,
+    sel_lo: u32,
+    sel_hi: u32,
+    newline_pad: f32,
+    mut out: Vec<(f32, f32)>,
+) {
+    out.clear()
+    if sel_hi <= sel_lo || line_ix >= l.lines.len() { return }
+    let ln = l.lines[line_ix]
+    // Does the selection intersect this visual line or its trailing hard newline?
+    let has_nl_sel = ln.hard_end && ln.byte_end < ln.para_next && sel_lo <= ln.byte_end && sel_hi > ln.byte_end
+    let lo = if sel_lo > ln.byte_start { sel_lo } else { ln.byte_start }
+    let hi = if sel_hi < ln.byte_end { sel_hi } else { ln.byte_end }
+    if lo < hi {
+        if ln.ordered {
+            let x0 = l.x_on_line(line_ix, lo)
+            let x1 = l.x_on_line(line_ix, hi)
+            let left = if x0 < x1 { x0 } else { x1 }
+            let right = if x0 < x1 { x1 } else { x0 }
+            if has_nl_sel && right >= ln.width - 0.5 { right = right + newline_pad }
+            if right > left { out.push((left, right)) }
+            return
+        }
+        // Mixed RTL/BiDi line: collect per-grapheme visual intervals and merge adjacent ones.
+        let f = ln.stop_first.to_u64()
+        let c = ln.stop_count.to_u64()
+        if c > 1u64 && f <= l.stops.len() && c <= l.stops.len() - f {
+            for k in 0u64..c - 1u64 {
+                let b0 = ml_u64_to_u32(l.stops[f + k].byte)
+                let b1 = ml_u64_to_u32(l.stops[f + k + 1u64].byte)
+                if b1 <= lo || b0 >= hi { continue }
+                let xa = l.stops[f + k].x
+                let xb = l.stops[f + k + 1u64].x
+                let s0 = if xa < xb { xa } else { xb }
+                let s1 = if xa < xb { xb } else { xa }
+                if s1 <= s0 { continue }
+                let merged = false
+                for m in 0u64..out.len() {
+                    let (p0, p1) = out[m]
+                    if s0 <= p1 + 0.5 && s1 >= p0 - 0.5 {
+                        out[m] = (if s0 < p0 { s0 } else { p0 }, if s1 > p1 { s1 } else { p1 })
+                        merged = true
+                        break
+                    }
+                }
+                if !merged { out.push((s0, s1)) }
+            }
+        }
+    }
+    if has_nl_sel {
+        let nx = ln.width
+        out.push((nx, nx + newline_pad))
+    }
+}
+
+/// Cache key for one multiline `.Scene` field layout.
+@derive(Copy, Eq)
+struct MlCacheKey {
+    id: ui.Id
+    source: FieldStopSource
+    font: ui.Font
+    wrap: bool
+    wrap_w_bits: u32
+}
+
+struct MlCacheEntry {
+    key: MlCacheKey
+    text: Vec<u8> = []
+    layout: MlLayout = MlLayout {}
+}
+
+/// Retained multiline visual-line layouts across frames (plus reusable scratch for preedit/shaping).
+struct MlCache {
+    entries: Vec<MlCacheEntry> = []
+    scratch: MlScratch = MlScratch {}
+    preedit_layout: MlLayout = MlLayout {}
+    preedit_spans: Vec<(f32, f32)> = []
+    sel_spans: Vec<(f32, f32)> = []
+    preedit_node: u32 = ui.NO_NODE
+    last_source: FieldStopSource = .Pure
+}
+
+priv fn ml_key_matches(entry: MlCacheEntry, key: MlCacheKey, span: [u8]) -> bool {
+    entry.key.id == key.id && entry.key.source == key.source
+        && entry.key.wrap == key.wrap && entry.key.wrap_w_bits == key.wrap_w_bits
+        && same_font_bits(entry.key.font, key.font)
+        && std.bytes.eq(entry.text.view_of(), span)
+}
+
+fn MlCache.find_entry(cache: MlCache, id: ui.Id) -> Option<u64> {
+    for i in 0u64..cache.entries.len() {
+        if cache.entries[i].key.id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn MlCache.clear(mut cache: MlCache) {
+    cache.entries.clear()
+    cache.preedit_layout.clear()
+    cache.preedit_node = ui.NO_NODE
+}
+
+/// Rebuilds or reuses cached `MlLayout` entries for every `.MultiLine` `.Scene` field.
+fn sync_ml_layouts<T: ui.engine.TextSystem>(
+    mut cache: MlCache,
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    fields: [ui.engine.FieldBinding],
+    text_sys: T,
+    phase: FieldStopPhase,
+) needs { ui.engine.HostTextOps, FieldStopHost } {
+    cache.preedit_node = ui.NO_NODE
+    let any_ml = false
+    for f in fields {
+        if f.kind is .MultiLine && f.input_owner is .Scene {
+            any_ml = true
+            break
+        }
+    }
+    if !any_ml {
+        cache.clear()
+        return
+    }
+    let source = FieldStopHost.source()
+    let can_reuse = !(source is .Pure) || phase is .Paint
+    let all_bytes: [u8] = decl.bytes.view_of()
+    let out_ix: u64 = 0u64
+    for f in fields {
+        if !(f.kind is .MultiLine) || !(f.input_owner is .Scene) { continue }
+        let i = f.node.to_u64()
+        if i >= decl.len() || i >= decl.text_at.len() || i >= decl.font.len()
+            || i >= decl.style.len() || i >= laid.target.len() { continue }
+        let text_at = decl.text_at[i]
+        let avail = field_stop_avail(all_bytes, text_at, f.value_len).to_u64()
+        let base = text_at.to_u64()
+        let span = all_bytes[base..base + avail]
+        let font = field_stop_font(decl, i)
+        let pad = decl.pad_of(i)
+        let tr = ui.engine.editor_text_rect_in(laid.target[i], pad, laid.is_cell_medium())
+        let eff_w = if f.wrap && std.f32.is_finite(tr.w) && tr.w > 1.0 { tr.w } else { 0.0 }
+        let key = MlCacheKey { id: f.id, source, font, wrap: f.wrap, wrap_w_bits: eff_w.to_bits() }
+        let found = Option<u64>.None
+        for k in out_ix..cache.entries.len() {
+            if cache.entries[k].key.id == f.id {
+                found = .Some(k)
+                break
+            }
+        }
+        let needs_fill = match found {
+            .Some(k) => {
+                if k != out_ix { cache.entries.swap(out_ix, k) }
+                !can_reuse || !ml_key_matches(cache.entries[out_ix], key, span)
+            }
+            .None => {
+                let last = cache.entries.len()
+                cache.entries.push(MlCacheEntry { key: key.clone() })
+                if last != out_ix { cache.entries.swap(out_ix, last) }
+                true
+            }
+        }
+        if needs_fill {
+            cache.entries[out_ix].key = move key
+            cache.entries[out_ix].text.clear()
+            if avail > 0u64 { cache.entries[out_ix].text.push_bytes(span) }
+            ml_layout_build(
+                span, font, f.wrap, eff_w, text_sys,
+                mut cache.scratch, mut cache.entries[out_ix].layout,
+            )
+        }
+        out_ix += 1u64
+    }
+    cache.entries.truncate(out_ix)
+    cache.last_source = source
+}
+
+/// Checks whether a `Scene` carries any `.MultiLine` `.Scene` field needing `MlCache` layout.
+@budget(max_heap_allocs: 0)
+fn ml_scroll_get(scrolls: [MlScrollState], id: ui.Id) -> (f32, f32) {
+    for sc in scrolls {
+        if sc.id == id { return (sc.x, sc.y) }
+    }
+    (0.0, 0.0)
+}
+
+fn ml_scroll_set(mut scrolls: Vec<MlScrollState>, id: ui.Id, x: f32, y: f32) {
+    if id.is_none() { return }
+    let cx = if std.f32.is_finite(x) && x > 0.0 { x } else { 0.0 }
+    let cy = if std.f32.is_finite(y) && y > 0.0 { y } else { 0.0 }
+    for i in 0u64..scrolls.len() {
+        if scrolls[i].id == id {
+            scrolls[i].x = cx
+            scrolls[i].y = cy
+            return
+        }
+    }
+    scrolls.push(MlScrollState { id, x: cx, y: cy })
+}

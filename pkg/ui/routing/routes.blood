@@ -423,7 +423,7 @@ priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Show
     fields: [FieldBinding]) -> Option<(ui.authority.FieldRoute, DisplayedKey)> {
     let n = std.num.min<u64>(d.len(), shown.live_row_len())
     for f in fields {
-        if !(f.kind is .SingleLine) || f.read_only { continue }
+        if !(f.input_owner is .Scene) || f.read_only { continue }
         let i = f.node.to_u64()
         if i >= n || i >= shown.state.len() || shown.id[i] != f.id { continue }
         if (shown.state[i] & FOCUS) == 0u8 { continue }
